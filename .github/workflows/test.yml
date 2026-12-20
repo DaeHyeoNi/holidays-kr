@@ -25,3 +25,32 @@ jobs:
           docker run --rm --network none \
             --entrypoint python holiday-tests \
             -m unittest discover -s tests -v
+
+      - name: Verify live HTTPS holiday API
+        if: github.event.pull_request.number == 2 && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fix/holiday-api-resilience'
+        env:
+          HOLIDAY_API_KEY: ${{ secrets.HOLIDAY_API_KEY }}
+        run: |
+          docker run --rm -i --read-only \
+            -e HOLIDAY_API_KEY -e PYTHONDONTWRITEBYTECODE=1 \
+            --entrypoint python holiday-tests - <<'PY'
+          import time
+          from main import HolidayManager
+
+          manager = HolidayManager()
+          for year in (2026, 2027):
+              started = time.monotonic()
+              holidays = manager.fetch_holiday_list(year)
+              live = manager.format_holidays(holidays)
+              saved = manager.load_json(f"data/{year}.json")
+              missing = len(saved.keys() - live.keys())
+              added = len(live.keys() - saved.keys())
+              changed = sum(live[date] != saved[date] for date in live.keys() & saved.keys())
+              print(
+                  f"{year}: HTTPS success, records={len(holidays)}, "
+                  f"dates={len(live)}, matches_repository={live == saved}, "
+                  f"missing_dates={missing}, added_dates={added}, changed_dates={changed}, "
+                  f"elapsed={time.monotonic() - started:.2f}s",
+                  flush=True,
+              )
+          PY
