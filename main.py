@@ -3,6 +3,7 @@ import glob
 import hashlib
 import json
 import os
+import time
 import uuid
 from datetime import datetime
 
@@ -11,22 +12,100 @@ from icalendar import Calendar, Event
 
 
 class HolidayManager:
+    TIMEOUT = (5, 15)
+    MAX_ATTEMPTS = 4
+    RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+
     def __init__(self):
-        self.api = "http://apis.data.go.kr/B090041/openapi/service/SpcdeInfoService/getRestDeInfo"
+        self.api = "https://apis.data.go.kr/B090041/openapi/service/SpcdeInfoService/getRestDeInfo"
         self.data_dir = "data"
         os.makedirs(self.data_dir, exist_ok=True)
 
+    def request_holidays(self, params):
+        for attempt in range(self.MAX_ATTEMPTS):
+            try:
+                response = requests.get(
+                    self.api,
+                    params=params,
+                    timeout=self.TIMEOUT,
+                    allow_redirects=False,
+                )
+            except requests.exceptions.SSLError:
+                raise RuntimeError("Holiday API TLS verification failed") from None
+            except (
+                requests.exceptions.Timeout,
+                requests.exceptions.ConnectionError,
+            ) as exc:
+                reason = type(exc).__name__
+            except requests.exceptions.RequestException:
+                raise RuntimeError("Holiday API request failed") from None
+            else:
+                if response.status_code == 200:
+                    return response
+                if response.status_code not in self.RETRYABLE_STATUS:
+                    raise RuntimeError(f"Holiday API HTTP {response.status_code}")
+                reason = f"HTTP {response.status_code}"
+
+            if attempt == self.MAX_ATTEMPTS - 1:
+                raise RuntimeError(
+                    f"Holiday API failed after {self.MAX_ATTEMPTS} attempts: {reason}"
+                ) from None
+
+            delay = 2**attempt
+            print(
+                f"Holiday API request failed: {reason}. Retrying in {delay}s "
+                f"({attempt + 1}/{self.MAX_ATTEMPTS})",
+                flush=True,
+            )
+            time.sleep(delay)
+
     def fetch_holiday_list(self, year):
+        api_key = os.getenv("HOLIDAY_API_KEY")
+        if not api_key:
+            raise RuntimeError("HOLIDAY_API_KEY is not set")
+
         params = {
             "solYear": year,
-            "ServiceKey": os.getenv("HOLIDAY_API_KEY"),
+            "ServiceKey": api_key,
             "_type": "json",
             "numOfRows": "100",
         }
-        response = requests.get(self.api, params=params)
-        response.raise_for_status()
+        response = self.request_holidays(params)
 
-        return response.json()["response"]["body"]["items"]["item"]
+        try:
+            payload = response.json()["response"]
+            if payload["header"]["resultCode"] != "00":
+                raise ValueError("API returned an error")
+
+            body = payload["body"]
+            total_count = int(body["totalCount"])
+            holidays = body["items"]["item"]
+            if isinstance(holidays, dict):
+                holidays = [holidays]
+
+            if (
+                not isinstance(holidays, list)
+                or not holidays
+                or len(holidays) != total_count
+            ):
+                raise ValueError("Incomplete holiday data")
+
+            for holiday in holidays:
+                date_str = str(holiday["locdate"])
+                if len(date_str) != 8 or not date_str.isascii() or not date_str.isdigit():
+                    raise ValueError("Invalid holiday date")
+                date = datetime.strptime(date_str, "%Y%m%d")
+                if date.year != year:
+                    raise ValueError("Unexpected holiday year")
+
+                name = holiday["dateName"]
+                if not isinstance(name, str) or not name.strip():
+                    raise ValueError("Invalid holiday name")
+
+        except (KeyError, ValueError, TypeError, OverflowError):
+            raise RuntimeError(f"Invalid holiday API response for {year}") from None
+
+        return holidays
 
     def format_holidays(self, holidays):
         formatted = {}
@@ -53,10 +132,13 @@ class HolidayManager:
 
     def cleanup_old_files(self):
         current_year = datetime.now().year
+        removed = False
         for file in glob.glob(os.path.join(self.data_dir, "*.json")):
             year = int(os.path.basename(file).split(".")[0])
             if year < current_year - 2:
                 os.remove(file)
+                removed = True
+        return removed
 
     def generate_ics(self):
         # Create calendar
@@ -101,31 +183,35 @@ class HolidayManager:
             return hashlib.md5(f.read()).hexdigest()
 
     def process_holidays(self):
-        years = [datetime.now().year, datetime.now().year + 1]
-        changes_detected = False
+        current_year = datetime.now().year
+        years = [current_year, current_year + 1]
+        pending_updates = {}
 
         for year in years:
             holidays = self.fetch_holiday_list(year)
-            if not holidays:
-                continue
-
             formatted_data = self.format_holidays(holidays)
+            if not formatted_data:
+                raise RuntimeError(f"Empty holiday data for {year}")
+
             filename = os.path.join(self.data_dir, f"{year}.json")
-
-            # Check if file exists and compare content
             if os.path.exists(filename):
-                with open(filename, "r") as f:
-                    existing_data = json.load(f)
-                if existing_data != formatted_data:
-                    self.save_json(formatted_data, year)
-                    changes_detected = True
-            else:
-                self.save_json(formatted_data, year)
-                changes_detected = True
+                existing_data = self.load_json(filename)
+                removed_dates = existing_data.keys() - formatted_data.keys()
+                if removed_dates:
+                    raise RuntimeError(
+                        f"Unexpected holiday removal in {year}: {sorted(removed_dates)}"
+                    )
+                if existing_data == formatted_data:
+                    continue
 
-        self.cleanup_old_files()
+            pending_updates[year] = formatted_data
 
-        if changes_detected:
+        # Do not modify any files until both years have been fetched and validated.
+        for year, data in pending_updates.items():
+            self.save_json(data, year)
+
+        removed = self.cleanup_old_files()
+        if pending_updates or removed or not os.path.exists("holidays.ics"):
             self.generate_ics()
             return True
         return False
